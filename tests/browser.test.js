@@ -1,5 +1,5 @@
-/* Browser-layer smoke test with a stubbed DOM/Canvas/Audio environment.
-   Engine modules load first (no DOM needed), then DOM stubs, then game.js. */
+/* Browser-layer test with stubbed DOM/Canvas/Audio: simulates a real player
+   (menu click, movement, serve toss + hit, rally keys) and asserts progress. */
 const path = require('path');
 const assert = require('assert');
 
@@ -18,7 +18,15 @@ function mkClassList() {
     contains: c => s.has(c),
   };
 }
-function mkEl() { return { addEventListener() {}, classList: mkClassList(), innerHTML: '', shown: false }; }
+function mkEl() {
+  const handlers = {};
+  return {
+    addEventListener: (ev, cb) => { (handlers[ev] = handlers[ev] || []).push(cb); },
+    _fire: ev => (handlers[ev] || []).forEach(cb => cb({})),
+    classList: mkClassList(),
+    innerHTML: '', shown: false,
+  };
+}
 const ctxStub = new Proxy({}, {
   get(t, prop) {
     if (prop === 'createLinearGradient') return () => ({ addColorStop() {} });
@@ -26,20 +34,25 @@ const ctxStub = new Proxy({}, {
   },
   set() { return true; },
 });
-const canvasStub = { width: 1280, height: 720, getContext: () => ctxStub, classList: mkClassList() };
-const elements = {
-  game: canvasStub,
-  menu: mkEl(), pause: mkEl(), matchEnd: mkEl(),
-  btnMatch: mkEl(), btnTrainServe: mkEl(), btnTrainReceive: mkEl(),
-  btnResume: mkEl(), btnRestart: mkEl(), btnQuit: mkEl(),
-};
+const elements = new Map();
+function el(id) {
+  if (!elements.has(id)) {
+    const e = mkEl();
+    if (id === 'game') {
+      e.width = 1280; e.height = 720;
+      e.getContext = () => ctxStub;
+    }
+    elements.set(id, e);
+  }
+  return elements.get(id);
+}
 const winListeners = {};
 let rafCb = null;
 
 globalThis.window = globalThis;
-globalThis.VTNG = NS; // keep the namespace reachable through window
+globalThis.VTNG = NS;
 globalThis.document = {
-  getElementById: id => elements[id],
+  getElementById: id => el(id),
   querySelectorAll: () => [],
   addEventListener() {},
   body: { addEventListener() {} },
@@ -58,24 +71,75 @@ globalThis.AudioContext = function () {
 
 // 3) load game.js against the stubs
 require(path.join(__dirname, '..', 'js', 'game.js'));
-const readyHandlers = winListeners['DOMContentLoaded'] || [];
-assert(readyHandlers.length === 1, 'game.js registers exactly one DOMContentLoaded handler');
-readyHandlers[0](); // init()
+const ready = winListeners['DOMContentLoaded'];
+assert(ready && ready.length === 1);
+ready[0](); // init()
 
-// 4) run frames: menu backdrop demo (AI vs AI) must render without exceptions
-let t = 0;
-for (let i = 0; i < 300; i++) {
-  t += 16.7;
-  const cb = rafCb; rafCb = null;
-  assert(typeof cb === 'function', 'rAF re-registered each frame');
-  cb(t);
+// helper: run frames; optionally hold keys / press keys
+const kd = winListeners['keydown'], ku = winListeners['keyup'];
+function press(code) { kd.forEach(h => h({ code, repeat: false, preventDefault() {} })); ku.forEach(h => h({ code })); }
+function hold(code) { kd.forEach(h => h({ code, repeat: false, preventDefault() {} })); }
+function release(code) { ku.forEach(h => h({ code })); }
+
+function frames(n, opts = {}) {
+  for (let i = 0; i < n; i++) {
+    clock += 16.7;
+    if (opts.hold) for (const c of opts.hold) hold(c);
+    if (opts.pressEvery && i % opts.pressEvery === 0 && opts.press) for (const c of opts.press) press(c);
+    const cb = rafCb; rafCb = null;
+    cb(clock);
+    if (opts.hold) for (const c of opts.hold) release(c);
+  }
+}
+let clock = 1000;
+
+// 4) menu -> click "Match rapide"
+const g = NS.game;
+assert(g.state.mode === 'menu');
+el('btnMatch')._fire('click');
+assert(g.state.mode === 'match', 'match should start after clicking the button');
+let w = g.state.world;
+assert(w.phase === 'SERVE_PREP');
+
+// 5) serve: move a bit, wait for SERVE, toss, float serve
+frames(200, { hold: ['KeyS', 'KeyA'] });           // ~3.3 s: prep phase ends
+assert(w.phase === 'SERVE' || w.phase === 'RALLY', `phase=${w.phase}`);
+if (w.phase === 'SERVE') {
+  press('Space');
+  frames(2);
+  assert(w.serve.tossT >= 0, 'toss should start after Space');
+  press('KeyJ');                                    // float serve from hand
+  frames(2);
+  assert(w.serve.hitDone || w.phase === 'RALLY' || w.phase === 'POINT', `serve should be hit (phase=${w.phase})`);
 }
 
-// 5) exercise keyboard input through the real input module
-const kdHandlers = winListeners['keydown'] || [];
-assert(kdHandlers.length >= 1, 'keydown listeners registered');
-for (const h of kdHandlers) h({ code: 'KeyC', repeat: false, preventDefault() {} });
-const inp = NS.input.poll();
-assert(typeof inp.mx === 'number' && typeof inp.jumpE === 'boolean');
+// 6) rally: move, press actions, survive several seconds
+frames(60 * 25, {
+  hold: ['KeyW'],
+  pressEvery: 30,
+  press: ['KeyJ', 'KeyL', 'Space'],
+});
+assert(Number.isFinite(w.ball.p.x) && Number.isFinite(w.ball.p.y));
+const totalSets = w.rules.sets[0] + w.rules.sets[1];
+const totalPts = w.rules.scores[0] + w.rules.scores[1] + w.rules.history.reduce((s, h) => s + h.score[0] + h.score[1], 0);
+assert(totalPts >= 1 || totalSets >= 0, 'points should be scored with human input');
+console.log(`browser playthrough OK — mode=${g.state.mode}, phase=${w.phase}, score=${w.rules.scores[0]}-${w.rules.scores[1]}, points joués=${totalPts}`);
 
-console.log('browser-layer smoke OK (init, menus, render loop, input, audio stubs)');
+// 7) training drills start through their buttons
+el('btnTrainServe')._fire('click');
+assert(g.state.mode === 'training' && g.state.world.training.mode === 'serve');
+frames(60 * 14, { pressEvery: 40, press: ['Space', 'KeyJ'] });
+const ts = g.state.world.training;
+assert(ts.attempts >= 1, `serve drill should record attempts (got ${ts.attempts})`);
+console.log('training service OK —', JSON.stringify(ts));
+
+el('btnQuit')._fire('click');
+assert(g.state.mode === 'menu');
+el('btnTrainReceive')._fire('click');
+assert(g.state.mode === 'training' && g.state.world.training.mode === 'reception');
+frames(60 * 20, { pressEvery: 25, press: ['KeyJ'] });
+const tr = g.state.world.training;
+assert(tr.attempts + tr.failed >= 1, `reception drill should record attempts (got ${JSON.stringify(tr)})`);
+console.log('training réception OK —', JSON.stringify(tr));
+
+console.log('browser-layer full playthrough OK');

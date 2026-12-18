@@ -198,4 +198,11 @@
   }
 
   window.addEventListener('DOMContentLoaded', init);
+
+  // Test/automation hook (harmless in production)
+  window.VTNG.game = {
+    start,
+    toMenu,
+    get state() { return { mode, paused, world, difficulty: chosenDifficulty }; },
+  };
 })();
